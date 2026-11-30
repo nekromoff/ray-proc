@@ -50,6 +50,12 @@ local music = {
   onBar = nil,   -- function(status)
   onBeat = nil,  -- function(beat, bar)
   onNote = nil,  -- function(note)  needs init{ noteEvents = true }
+  -- function(note) for each note before it is played: at the start of every
+  -- bar, its notes and those of the next bar (and again after a change within
+  -- it), with note.ahead = seconds until it sounds; note.first marks the first
+  -- of a batch, which replaces what an earlier batch for the same note.bar
+  -- said (a batch with nothing in it has just note.clear). Needs noteEvents.
+  onUpcoming = nil,
   onError = nil, -- function(message)  default prints a warning
   -- How a change of area, style, rhythm, mood, key or seed moves to the new music
   -- unless told otherwise:
@@ -61,6 +67,9 @@ local music = {
   -- Bars of intro that music.play puts before a piece (0 = none).
   introBars = 1,
   mix = {}, -- what music.setMix has set
+  -- What music.setInstrument has set: per style, track name (or
+  -- "track.drum") = patch.
+  instruments = {},
 }
 
 local defs = util.loadDefs(presets) -- main-thread copy, for validation and listing
@@ -136,6 +145,8 @@ local function handle(e)
     if music.onBeat then music.onBeat(e.beat, e.bar) end
   elseif e.type == "note" then
     if music.onNote then music.onNote(e) end
+  elseif e.type == "upcoming" then
+    if music.onUpcoming then music.onUpcoming(e) end
   elseif e.type == "stopped" then
     status.playing = false
   elseif e.type == "error" then
@@ -174,13 +185,16 @@ local function short(v)
 end
 
 -- The piece as one line of text, e.g.
---   "style=chill, rhythm=waltz, mood=happy, key=G, seed=7, intensity=0.5, mix=drums:0.6 lead:1.3"
+--   "style=chill, rhythm=waltz, mood=happy, key=G, seed=7, intensity=0.5, mix=drums:0.6 lead:1.3,
+--    instruments=keys:warmpad drums.kick:timpani"
 -- Give it to music.play, music.set or music.parse to get the same music back.
 -- Without an argument it describes what is playing (as last asked for, with
--- the balance from music.setMix); with a state table it writes that state
--- down (its `mix` field, if any, is the balance).
+-- the balance from music.setMix and the style's instruments from
+-- music.setInstrument); with a state table it writes that state down (its
+-- `mix` and `instruments` fields, if any, too).
 function music.export(state)
   local mix = state and state.mix or (not state and music.mix) or nil
+  local swaps = state and state.instruments or (not state and music.instruments[wanted.style]) or nil
   state = state or wanted
   local parts = {}
   for _, k in ipairs(FIELDS) do
@@ -198,6 +212,15 @@ function music.export(state)
     table.sort(names)
     for i, name in ipairs(names) do items[i] = name .. ":" .. short(mix[name]) end
     if #items > 0 then parts[#parts + 1] = "mix=" .. table.concat(items, " ") end
+  end
+  if swaps then
+    local names, items = {}, {}
+    for name, patch in pairs(swaps) do
+      if patch then names[#names + 1] = name end
+    end
+    table.sort(names)
+    for i, name in ipairs(names) do items[i] = name .. ":" .. swaps[name] end
+    if #items > 0 then parts[#parts + 1] = "instruments=" .. table.concat(items, " ") end
   end
   return table.concat(parts, ", ")
 end
@@ -228,20 +251,44 @@ function music.parse(text)
         end
         state.mix[name] = tonumber(value)
       end
+    elseif k == "instruments" then
+      -- "keys:warmpad drums.kick:timpani": patch per track (or drum of a kit)
+      state.instruments = {}
+      for item in v:gmatch("%S+") do
+        local name, patch = item:match("^([%w_%.]+):([%w_%-]+)$")
+        if not name then
+          error("rayproc: instruments wants track:patch pairs, got '" .. item .. "' in '" .. text .. "'", 2)
+        end
+        state.instruments[name] = patch
+      end
     end
   end
   if not found then error("rayproc: nothing to play in '" .. text .. "'", 2) end
   local err = Engine.validate(defs, state)
   if err then error("rayproc: " .. err, 2) end
+  if state.instruments then
+    for name, patch in pairs(state.instruments) do
+      if not defs.patches[patch] then error("rayproc: unknown patch '" .. patch .. "' in '" .. text .. "'", 2) end
+    end
+  end
   return state
 end
 
--- A state may carry a balance (`mix`, as music.parse gives it): it goes to
--- music.setMix, the rest to the engine.
+-- A state may carry a balance (`mix`, as music.parse gives it) and
+-- instruments: they go to music.setMix and music.setInstruments (for the
+-- state's style), the rest to the engine.
 local function takeMix(state)
-  local mix = state.mix
-  state.mix = nil
+  local mix, swaps = state.mix, state.instruments
+  state.mix, state.instruments = nil, nil
   if mix then music.setMix(mix) end
+  if swaps then
+    -- The piece's instruments, all of them: what it does not name is the style's own.
+    local style = state.style or wanted.style
+    local values = {}
+    for name in pairs(music.instruments[style] or {}) do values[name] = false end
+    for name, patch in pairs(swaps) do values[name] = patch end
+    music.setInstruments(values, style)
+  end
 end
 
 local function resolve(what)
@@ -406,6 +453,69 @@ function music.setMix(what, volume)
     music.mix[name] = math.max(0, value)
   end
   send({ op = "mix", values = values })
+end
+
+-- The tracks of a style (default: the one asked for last), in order:
+-- { name =, role =, patch = (its own), kit = { kick =, snare =, ... } (drums),
+-- instrument = (what plays now: patch, or for drums the kit with swaps) }.
+function music.tracks(style)
+  style = style or wanted.style
+  local def = defs.styles[style]
+  if not def then error("rayproc: unknown style '" .. tostring(style) .. "'", 2) end
+  local swaps = music.instruments[style] or {}
+  local out = {}
+  for i, track in ipairs(def.tracks) do
+    local name = track.name or track.role
+    local t = { name = name, role = track.role, patch = track.patch, kit = util.deepcopy(track.kit) }
+    if track.kit then
+      t.instrument = {}
+      for drum, patch in pairs(track.kit) do t.instrument[drum] = swaps[name .. "." .. drum] or patch end
+    else
+      t.instrument = swaps[name] or track.patch
+    end
+    out[i] = t
+  end
+  return out
+end
+
+-- Play a track of a style on another instrument (patch). `track` is the
+-- track's name, or "name.drum" for one drum of a kit ("drums.kick"); patch
+-- false goes back to the style's own. `style` defaults to the one asked for
+-- last. Heard from the next note; kept per style (music.instruments) and
+-- written down by music.export.
+--   music.setInstrument("keys", "warmpad")
+--   music.setInstrument("drums.snare", "rim", "synth")
+function music.setInstrument(track, patch, style)
+  music.setInstruments({ [track] = patch or false }, style)
+end
+
+-- Several at once: { keys = "warmpad", ["drums.kick"] = "timpani" }, or
+-- false to give the style all its own instruments back.
+function music.setInstruments(values, style)
+  style = style or wanted.style
+  local def = defs.styles[style]
+  if not def then error("rayproc: unknown style '" .. tostring(style) .. "'", 2) end
+  local own = music.instruments[style] or {}
+  if values == false then
+    values = {}
+    for name in pairs(own) do values[name] = false end
+  else
+    values = util.deepcopy(values)
+  end
+  for name, patch in pairs(values) do
+    local tname, drum = tostring(name):match("^([^%.]+)%.?(.*)$")
+    local found
+    for _, track in ipairs(def.tracks) do
+      if (track.name or track.role) == tname and (drum == "") == (track.kit == nil) then found = track end
+    end
+    if not found then error("rayproc: style '" .. style .. "' has no track '" .. tostring(name) .. "'", 2) end
+    if patch and not defs.patches[patch] then error("rayproc: unknown patch '" .. tostring(patch) .. "'", 2) end
+    local default = (drum ~= "") and found.kit[drum] or found.patch
+    own[name] = (patch and patch ~= default) and patch or nil
+    values[name] = own[name] or false
+  end
+  music.instruments[style] = next(own) and own or nil
+  send({ op = "instruments", style = style, values = values })
 end
 
 -- Definitions. See presets.lua for the fields of each kind.

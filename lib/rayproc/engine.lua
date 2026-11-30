@@ -55,6 +55,7 @@ function Engine.new(opts)
     active = {}, activeStyle = nil, fill = nil, -- which tracks play this bar; fill announcing a new one
     hrand = 1,                    -- humanisation random state
     mix = {},                     -- volume per track name or role (see op "mix")
+    instruments = {},             -- per style: track (or "track.drum") = patch (see op "instruments")
   }, Engine)
   for _, key in ipairs(STATE_KEYS) do self.state[key] = Engine.DEFAULTS[key] end
   return self
@@ -294,6 +295,7 @@ end
 --     0) and fades after it
 --   { op = "volume", value = n }   { op = "noteEvents", value = bool }
 --   { op = "mix", values = { role or track name = volume } }
+--   { op = "instruments", style = name, values = { track name or "track.drum" = patch | false } }
 -- state fields: style, rhythm (false = the style's own), mood, key, seed,
 -- bpm (false = the rhythm's own, times the mood's tempo), intensity.
 function Engine:command(cmd)
@@ -383,6 +385,21 @@ function Engine:command(cmd)
     for name, value in pairs(cmd.values or {}) do
       self.mix[name] = max(0, tonumber(value) or 1)
     end
+  elseif op == "instruments" then
+    -- Another instrument for a track of a style: { keys = "warmpad" } swaps the
+    -- patch of the track named keys, { ["drums.kick"] = "timpani" } one piece
+    -- of a drum kit; false goes back to the style's own. Heard from the next note.
+    local style = cmd.style
+    if type(style) ~= "string" then return self:emit({ type = "error", message = "instruments need a style" }) end
+    local over = self.instruments[style] or {}
+    for name, patch in pairs(cmd.values or {}) do
+      if patch and not self.defs.patches[patch] then
+        self:emit({ type = "error", message = "unknown patch '" .. tostring(patch) .. "'" })
+      else
+        over[name] = patch or nil
+      end
+    end
+    self.instruments[style] = next(over) and over or nil
   elseif op == "audition" then
     self:audition(cmd)
   elseif op == "volume" then
@@ -756,8 +773,10 @@ function Engine:step()
       for _, track in ipairs(tracks) do
         local kit = track.role == "drums" and track.kit
         local drum = kit and (kit.snare and "snare" or kit.hat and "hat")
-        if drum and patches[kit[drum]] then
-          self.fill = { patch = patches[kit[drum]], drum = drum, track = track,
+        local over = self.instruments[style.name]
+        local name = drum and (over and over[(track.name or track.role) .. "." .. drum] or kit[drum])
+        if name and patches[name] then
+          self.fill = { patch = patches[name], drum = drum, track = track,
             gain = (track.gain or 1) * (style.gain or 1) * (self.mix[track.name] or self.mix.drums or 1) }
           break
         end
@@ -774,9 +793,15 @@ function Engine:step()
     end
   end
 
+  -- With note events on, the notes still to come in this bar are announced
+  -- at its start (and again after a change within it), so a display can show
+  -- them before they sound.
+  if self.noteEvents and (s == 0 or reconfigured) then self:announce(s, S, I, spb, chosen) end
+
   -- Humanisation: notes land a little late and vary in strength, by an amount
   -- the style sets (0 = machine tight).
   local human = style.humanize or 0
+  local swaps = self.instruments[style.name]
   for ti, track in ipairs(tracks) do
     local notes = bar.tracks[ti]
     local from = fromOf(track, chosen)
@@ -794,10 +819,17 @@ function Engine:step()
       -- melody just sounds out of tune.
       synth.detune = (role == "pad" or role == "drone") and (mood.detune or 1) or 1
       local late = human * ((role == "drums") and 0.006 or 0.014) * sr
+      local tname = track.name or role
+      local swap = swaps and swaps[tname]
       for i = 1, #notes do
         local n = notes[i]
         if n.step == s and n.lvl <= level then
-          local patch = patches[n.patch or track.patch]
+          local patch
+          if n.drum then
+            patch = patches[swaps and swaps[tname .. "." .. n.drum] or n.patch]
+          else
+            patch = patches[swap or n.patch or track.patch]
+          end
           if patch then
             local midi = n.deg and theory.degreeToMidi(self.tonic + (self.lift or 0), self.scale, n.deg) or 60
             local dur = n.dur * spb * gate
@@ -830,6 +862,64 @@ function Engine:step()
   self.stepSamples = len
   self.nextStep = self.nextStep + len
   self.stepInBar = (s + 1) % S
+end
+
+-- Emit an "upcoming" event for every note of the bar from step `s` on, and
+-- for every note of the bar after it, as far as can be told now (the layers
+-- and intensity of this step; a change still to come can alter them):
+-- { track, midi, drum, vel, dur, ahead = seconds from this step, bar, first =
+-- true on the first note of a bar's batch }. A later batch for the same bar
+-- replaces the earlier one.
+function Engine:announce(s, S, I, spb, chosen)
+  local sw = self.swing
+  local function at(step) -- samples from the start of the bar to `step`
+    return step * spb + ((sw ~= 0 and step % 2 == 1) and sw * spb or 0)
+  end
+  self:announceBar(self.bar, self.barCount, s, S, I, -at(s), self.lift, chosen, spb, false)
+  -- The next bar, unless a bridge, intro, outro or fanfare is under way.
+  if not self.trans and self.bar and not self.stopping then
+    local c = self.composer
+    local bar, sectionIndex, length = c.bar, c.sectionIndex, c.length
+    c:advance()
+    local ok, nextBar = pcall(c.getBar, c)
+    local lift = self:liftFor()
+    c.bar, c.sectionIndex, c.length = bar, sectionIndex, length
+    if ok and nextBar then
+      self:announceBar(nextBar, self.barCount + 1, 0, S, I, at(S) - at(s), lift, chosen, spb, true)
+    end
+  end
+end
+
+function Engine:announceBar(bar, barNo, s, S, I, offset, lift, chosen, spb, ahead)
+  local style, mood, sr = self.style, self.mood, self.sr
+  local sw, density, moodGate = self.swing, mood.density or 1, mood.gate or 1
+  local first = true
+  for ti, track in ipairs(style.tracks) do
+    local notes = bar.tracks[ti]
+    local from = fromOf(track, chosen)
+    -- This bar: the layers that play it; the next: those the intensity calls for now.
+    local on
+    if ahead then on = I >= from and I < (track.to or 2) else on = self.active[ti] end
+    if notes and on then
+      local level = (from > 0 and from < 1) and max(0, (I - from) / (1 - from)) or 1
+      level = level * density * ((self.leaving and not ahead) and 0.5 or 1)
+      local role = track.role
+      local gate = (track.gate or 0.95) * ((role == "lead" or role == "harmony" or role == "arp" or role == "bass") and moodGate or 1)
+      for _, n in ipairs(notes) do
+        if n.step >= s and n.step < S and n.lvl <= level then
+          local step = n.step
+          local when = step * spb + ((sw ~= 0 and step % 2 == 1) and sw * spb or 0)
+          self:emit({ type = "upcoming", track = track.name or role, bar = barNo, first = first,
+            midi = n.deg and theory.degreeToMidi(self.tonic + (lift or 0), self.scale, n.deg) or 60,
+            drum = n.drum, vel = n.vel, dur = n.dur * spb * gate / sr, ahead = (when + offset) / sr })
+          first = false
+        end
+      end
+    end
+  end
+  if first then -- nothing to come: still clear what an earlier batch said
+    self:emit({ type = "upcoming", bar = barNo, first = true, clear = true })
+  end
 end
 
 -- Render `frames` stereo frames into `out` (int16_t*, interleaved).

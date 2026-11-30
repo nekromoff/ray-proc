@@ -897,6 +897,60 @@ function tests.export_and_parse_carry_the_mix()
   assert(music.parse("style=chill").mix == nil, "no mix in the line, none in the state")
 end
 
+-- At steady intensity every note announced for a bar (the last batch, at its
+-- start) is played in it, and nothing else; the bar after is announced ahead.
+function tests.upcoming_notes_are_the_ones_played()
+  local e = newEngine({ style = "chill", mood = "happy", seed = 2, intensity = 0.7 })
+  local announced, played, bar, ahead = {}, {}, 0, false
+  local buf = ffi.new("int16_t[?]", N * 2)
+  for _ = 1, math.floor(10 * e.sr / N) do
+    e:render(buf, N)
+    for _, ev in ipairs(e:drain()) do
+      if ev.type == "bar" then bar = ev.bar
+      elseif ev.type == "upcoming" then
+        if ev.bar > bar then ahead = true end
+        if ev.first then announced[ev.bar] = 0 end
+        if not ev.clear then announced[ev.bar] = announced[ev.bar] + 1 end
+      elseif ev.type == "note" then played[bar] = (played[bar] or 0) + 1 end
+    end
+  end
+  assert(bar >= 4, "should have played a few bars")
+  assert(ahead, "the next bar should be announced ahead")
+  for b = 2, bar - 1 do
+    assert(announced[b] and announced[b] == played[b],
+      ("bar %d: %s announced, %s played"):format(b, tostring(announced[b]), tostring(played[b])))
+  end
+end
+
+-- A track can play another instrument; the swap is kept per style and
+-- travels with an exported piece.
+function tests.instruments_can_be_swapped()
+  local music = require("lib.rayproc")
+  local line = music.export({ style = "chill", instruments = { keys = "warmpad", ["drums.kick"] = "timpani" } })
+  assert(line == "style=chill, instruments=drums.kick:timpani keys:warmpad", line)
+  local state = music.parse(line)
+  assert(state.instruments.keys == "warmpad" and state.instruments["drums.kick"] == "timpani")
+  assert(not pcall(music.parse, "style=chill, instruments=keys:nosuchpatch"), "an unknown patch should be an error")
+
+  -- The engine plays the swapped patch on the next notes.
+  local function patchesOf(swaps)
+    local e = newEngine({ style = "chill", mood = "happy", seed = 2, intensity = 1 })
+    if swaps then e:command({ op = "instruments", style = "chill", values = swaps }) end
+    local used = {}
+    local noteOn = e.synth.noteOn
+    e.synth.noteOn = function(self, patch, ...)
+      used[patch.name] = true
+      return noteOn(self, patch, ...)
+    end
+    render(e, 6)
+    return used
+  end
+  local own, swapped = patchesOf(nil), patchesOf({ keys = "warmpad", ["drums.kick"] = "timpani" })
+  assert(own.epiano and own.softkick and not own.warmpad, "chill plays its own instruments")
+  assert(swapped.warmpad and swapped.timpani and not swapped.epiano and not swapped.softkick,
+    "the swapped instruments play instead")
+end
+
 -- The folders hold exactly what presets loaded, and comparing them as reload
 -- does finds nothing changed (so a reload with no edits redefines nothing).
 function tests.definition_folders_load_and_compare_equal()

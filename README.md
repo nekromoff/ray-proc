@@ -46,6 +46,8 @@ music.pulse(0.4, 3, { beat = true })   -- throb: up on every beat, fading out
 music.trigger("success")       -- one-shot phrase, always in key
 music.trigger("victory")       -- fanfare: the band plays it for 2-4 bars, then carries on
 music.setMix({ drums = 0.6, lead = 1.3 })   -- balance between the voices (by role or track name)
+music.setInstrument("keys", "warmpad")      -- another instrument for a track of the current style
+music.setInstrument("drums.kick", "timpani")  -- ... or for one drum of its kit; false = its own
 music.stop(2)                  -- closing bar on the tonic, then a 2 s fade
 music.stop(3, { hold = 2, slow = 0.5 })   -- broader closing bar, chord held 2 s, then the fade
 music.audition("bell", "scale") -- hear one instrument on its own ("note", "scale", "chord")
@@ -61,7 +63,10 @@ music.defineArea("village", music.parse("style=chill, mood=happy, key=G, seed=7"
 ```
 
 `mix` is the balance from `music.setMix` (only voices not at 1); a line
-without it leaves the balance as it is.
+without it leaves the balance as it is. `instruments=keys:warmpad drums.kick:timpani`
+holds the instruments swapped with `music.setInstrument`; they are kept per
+style, so each style remembers its own. `music.tracks(style)` lists a style's
+tracks with what each plays now.
 
 In the demo:
 
@@ -75,6 +80,13 @@ In the demo:
   **note** / **scale** / **chord** play it (`p` = scale).
 - **reload** (F5) re-reads the definition folders; edit a file, press F5, hear it.
 - **stop** broadens the closing bar and holds its chord before the fade.
+- **bridge** (`b`) switches bridges and the intro off, so changes cut on the
+  bar line: quicker for trying things out.
+- The note roll has a lane per track (per drum of a kit). Notes come in from
+  the right and sound when they reach the scanner line next to the labels;
+  the roll shows about one bar ahead. The label on the left shows its instrument: click it for the list, wheel to step through
+  them, right click for the style's own. Swapped ones show in yellow and go
+  into **copy**.
 
 ## Model
 
@@ -231,8 +243,10 @@ music.setRhythm("mazurka")
 `music.init{ threaded, sampleRate, bufferSize, buffers, volume, noteEvents }`
 (optional; called automatically), `music.set{...}`, `setStyle`, `setRhythm`, `setKey`,
 `setSeed`, `setBPM`, `setVolume`, `pause`, `resume`, `list(kind)`, `reload`, `audition`,
+`setInstrument`, `setInstruments`, `tracks`,
 `music.status` (bar, chord, bpm, section ...), callbacks `music.onBar`,
-`onBeat`, `onNote`, and `music.newEngine()` for offline rendering. See the
+`onBeat`, `onNote`, `onUpcoming` (a bar's notes before they sound, with
+`ahead` = seconds to go), and `music.newEngine()` for offline rendering. See the
 comments in [lib/rayproc/init.lua](lib/rayproc/init.lua).
 
 Stingers only sound while music is playing; `music.audition` works either way.
