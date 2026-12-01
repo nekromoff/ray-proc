@@ -9,6 +9,8 @@ love .
 
 runs the demo (styles, moods, events, intensity slider, live note view).
 
+[output.webm](https://github.com/user-attachments/assets/2ee6e6ed-461a-41d8-af98-4df9b815ef12)
+
 ## Use
 
 The library is [lib/rayproc/](lib/rayproc); the rest is the demo and dev
