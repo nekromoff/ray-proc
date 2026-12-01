@@ -23,12 +23,16 @@
 local base = (...):match("^(.*)%.[^%.]+$")
 local RNG = require(base .. ".rng")
 local theory = require(base .. ".theory")
+local melody = require(base .. ".melody")
+local Voices = require(base .. ".voices")
 local floor, min, max = math.floor, math.min, math.max
 
 local Composer = {}
 Composer.__index = Composer
 
 local gen = {}
+local standIn
+local kinds = {} -- what a letter of the form can be: see Composer:write
 local DOMINANT = 4 -- degree class of the chord on the fifth step
 
 -- Chord tones as degree classes 0..6, sorted: a close voicing inside one
@@ -277,74 +281,8 @@ end
 -- Melody. A section's tune is built from two one-bar motifs (a rhythm plus a
 -- contour of scale steps) laid out as  a  a'  b  cadence, re-fitted to each
 -- bar's chord: strong beats land on chord tones, the rest move by step.
-local MOVES = { -3, -2, -1, 0, 1, 2, 3 }
-local MOVE_WEIGHTS = { 0.4, 1, 3, 1.2, 3, 1, 0.4 }
-
--- contour > 0 favours rising lines, < 0 falling; leap scales how often the
--- melody jumps instead of stepping.
-local function moveWeights(contour, leap)
-  local w = {}
-  for i, move in ipairs(MOVES) do
-    local x = MOVE_WEIGHTS[i]
-    if move < 0 then x = x * (1 - 0.7 * contour) elseif move > 0 then x = x * (1 + 0.7 * contour) end
-    if move >= 2 or move <= -2 then x = x * leap end
-    w[i] = max(x, 0.01)
-  end
-  return w
-end
-
--- The theme of a melody: for every 16th of its two motifs, how readily a note
--- falls there (r), which way it moves (u) and how early it joins in (lvl).
-local function makeTheme(theme)
-  local motifs = {}
-  for m = 1, 2 do
-    local slots = {}
-    for s = 0, 31 do -- enough for any meter; a shorter bar reads the first steps
-      slots[s] = { r = theme:float(), u = theme:float(), lvl = theme:range(0.2, 0.8) }
-    end
-    motifs[m] = slots
-  end
-  return motifs
-end
-
--- The move that a draw u (0..1) selects under the given weights. One draw
--- maps to neighbouring moves under different weights, so a mood bends the
--- contour of a theme without scrambling it.
-local function pickMove(weights, u)
-  local total = 0
-  for i = 1, #weights do total = total + weights[i] end
-  local x = u * total
-  for i = 1, #weights do
-    x = x - weights[i]
-    if x < 0 then return MOVES[i] end
-  end
-  return MOVES[#MOVES]
-end
-
--- Read a motif out of the theme. A denser reading has every note of a sparser
--- one, and more.
-local function readMotif(slots, density, sixteenths, weights, S, half)
-  local motif = {}
-  for s = 0, S - 1 do
-    local slot = slots[s]
-    local weight = (s == 0 or s == half) and 1 or (s % 4 == 0) and 0.75 or (s % 2 == 0) and 0.45 or (sixteenths and 0.12 or 0)
-    if slot.r < weight * density * 1.4 then
-      motif[#motif + 1] = { step = s, move = pickMove(weights, slot.u), lvl = slot.lvl }
-    end
-  end
-  if #motif == 0 then
-    motif[1] = { step = 0, move = 0, lvl = 0 }
-    motif[2] = { step = half, move = 1, lvl = 0 }
-  end
-  return motif
-end
-
-local function snapToAllowed(deg, allowed, direction)
-  if not allowed or allowed[deg % 7] then return deg end
-  if allowed[(deg + direction) % 7] then return deg + direction end
-  if allowed[(deg - direction) % 7] then return deg - direction end
-  return deg
-end
+local moveWeights, makeTheme, pickMove = melody.moveWeights, melody.makeTheme, melody.pickMove
+local readMotif, snapToAllowed = melody.readMotif, melody.snapToAllowed
 
 function gen.lead(sec, ti, track, rng, ctx, theme)
   local S = ctx.steps
@@ -431,9 +369,28 @@ local function harmonize(lead, chord, track, ctx)
 end
 
 function gen.harmony(sec, ti, track, rng, ctx)
+  local src = ctx.source[ti]
   for _, bar in ipairs(sec.bars) do
-    bar.tracks[ti] = harmonize(ctx.leadIndex and bar.tracks[ctx.leadIndex], bar.chord, track, ctx)
+    bar.tracks[ti] = harmonize(src and bar.tracks[src], bar.chord, track, ctx)
   end
+end
+
+-- Counterpoint voices are written together, by the first of them (see
+-- voices.lua). In an ordinary section they enter one after another with the
+-- subject, over the section's chords.
+local function writeVoices(sec, plan, ctx, rng)
+  local lines = Voices.realise(plan, ctx, rng)
+  for v, voice in ipairs(ctx.voices) do
+    for b, bar in ipairs(sec.bars) do bar.tracks[voice.ti] = lines[v][b] or {} end
+  end
+  sec.voiced = true
+end
+
+function gen.voice(sec, ti, track, rng, ctx)
+  if sec.voiced then return end
+  local chords = {}
+  for b, bar in ipairs(sec.bars) do chords[b] = bar.chord end
+  writeVoices(sec, Voices.plans.loop(ctx.piece:material(), ctx, chords), ctx, rng)
 end
 
 -- Sparse, random high notes with long tails.
@@ -655,6 +612,28 @@ function bridge.harmony(sec, ti)
   for _, bar in ipairs(sec.bars) do bar.tracks[ti] = {} end
 end
 
+-- Voices hold the dominant chord, the bass its root; the top one runs up
+-- into the downbeat.
+function bridge.voice(sec, ti, track, rng, ctx)
+  local S = ctx.steps
+  local v, nv = ctx.voiceRank[ti], #ctx.voices
+  local voice = ctx.voices[v]
+  local top, lowest = v == 1, v == nv and nv > 1
+  local deg = lowest and (7 * floor((voice.center - DOMINANT) / 7 + 0.5) + DOMINANT)
+    or theory.nearestChordTone(voice.center, DOMINANT, 3)
+  for b, bar in ipairs(sec.bars) do
+    local run = top and b == sec.length and S >= 12
+    local notes = { { step = 0, dur = run and (S - 8) or S, deg = deg, vel = 0.7, lvl = (top or lowest) and 0 or 0.3 } }
+    if run then
+      for k = 0, 3 do
+        notes[#notes + 1] = { step = S - 8 + 2 * k, dur = 2, deg = snapToAllowed(deg - 3 + k, ctx.melody, 1),
+          vel = 0.65 + 0.08 * k, lvl = (k % 2 == 0) and 0 or 0.25 }
+      end
+    end
+    bar.tracks[ti] = notes
+  end
+end
+
 function bridge.sparkle(sec, ti, track, rng, ctx)
   local base7 = ((track.octave or 2) + ctx.octave) * 7
   local tones = voicing(DOMINANT, 3)
@@ -702,6 +681,45 @@ function bridge.drums(sec, ti, track, rng, ctx)
 end
 
 ------------------------------------------------------------------------------
+-- The order in which the tracks of a style are written. A track that reads
+-- another one comes after it: `after` names that track (or its role); a
+-- harmony reads the melody unless it says otherwise. Returns the order, the
+-- track each one reads, and each track's number among those of its role.
+local function writeOrder(tracks, leadIndex)
+  local source, order, roleIndex, count = {}, {}, {}, {}
+  for ti, track in ipairs(tracks) do
+    local role = tostring(track.role)
+    count[role] = (count[role] or 0) + 1
+    roleIndex[ti] = count[role]
+    if track.after then
+      for pass = 1, 2 do
+        for tj, other in ipairs(tracks) do
+          if not source[ti] and tj ~= ti and ((pass == 1 and other.name) or (pass == 2 and other.role)) == track.after then
+            source[ti] = tj
+          end
+        end
+      end
+    elseif track.role == "harmony" then
+      source[ti] = leadIndex or nil
+    end
+  end
+  local done, left = {}, #tracks
+  while left > 0 do
+    local stuck = true
+    for ti = 1, #tracks do
+      if not done[ti] and (not source[ti] or done[source[ti]]) then
+        done[ti], order[#order + 1], left, stuck = true, ti, left - 1, false
+      end
+    end
+    if stuck then -- tracks that read each other: as they come
+      for ti = 1, #tracks do
+        if not done[ti] then done[ti], order[#order + 1], left = true, ti, left - 1 end
+      end
+    end
+  end
+  return order, source, roleIndex
+end
+
 function Composer.new()
   return setmetatable({ sections = {}, sectionIndex = 0, bar = 0, length = 1 }, Composer)
 end
@@ -752,6 +770,9 @@ function Composer:configure(style, mood, seed, restart, rhythm, chosen)
   for ti, track in ipairs(style.tracks) do
     if track.role == "lead" and not self.ctx.leadIndex then self.ctx.leadIndex = ti end
   end
+  self.order, self.ctx.source, self.roleIndex = writeOrder(style.tracks, self.ctx.leadIndex)
+  self.ctx.voices, self.ctx.voiceRank = Voices.of(style.tracks)
+  self.ctx.piece = self
   -- Section A, B, C... each get a different progression from the mood.
   self.progOrder = {}
   for i = 1, #mood.progressions do self.progOrder[i] = i end
@@ -878,11 +899,12 @@ function Composer:vary(sec, letter, variant)
     -- The second voice follows the melody as it is now.
     for ti, track in ipairs(style.tracks) do
       if track.role == "harmony" then
-        tracks[ti] = harmonize(ctx.leadIndex and tracks[ctx.leadIndex], bar.chord, track, ctx)
+        local src = ctx.source[ti]
+        tracks[ti] = harmonize(src and tracks[src], bar.chord, track, ctx)
       end
     end
     var.bars[b] = { chord = bar.chord, chordStart = bar.chordStart, letter = bar.letter,
-      index = bar.index, length = bar.length, tracks = tracks }
+      index = bar.index, length = bar.length, tracks = tracks, lift = bar.lift }
   end
   return var
 end
@@ -910,7 +932,7 @@ function Composer:thin(sec)
       tracks[ti] = notes
     end
     out.bars[b] = { chord = bar.chord, chordStart = bar.chordStart, letter = bar.letter,
-      index = bar.index, length = bar.length, tracks = tracks, breakdown = true }
+      index = bar.index, length = bar.length, tracks = tracks, breakdown = true, lift = bar.lift }
   end
   return out
 end
@@ -920,7 +942,7 @@ end
 -- breakdown.
 function Composer:section(letter, ending, variant, breakdown)
   local sec = self:varied(letter, ending, variant)
-  if not breakdown then return sec end
+  if not breakdown or self:kindOf(letter) ~= "loop" then return sec end
   local thin = self.sections[sec]
   if not thin then
     thin = self:thin(sec)
@@ -929,9 +951,30 @@ function Composer:section(letter, ending, variant, breakdown)
   return thin
 end
 
+-- What a letter of the form is in this style: an entry of the style's
+-- `sections` ({ kind = ..., ... }), or an ordinary chord loop.
+function Composer:kindOf(letter)
+  local defs = self.style.sections
+  local def = type(defs) == "table" and defs[letter]
+  local kind = type(def) == "table" and def.kind or "loop"
+  -- Counterpoint needs voices to play it; without them the letter is a loop.
+  if not kinds[kind] or (kind ~= "loop" and #self.ctx.voices == 0) then kind = "loop" end
+  return kind, type(def) == "table" and def or {}
+end
+
 function Composer:varied(letter, ending, variant)
   ending, variant = ending or "none", variant or 0
   local key = letter .. ":" .. ending
+  if self:kindOf(letter) ~= "loop" then
+    -- A planned section is written anew for each time it comes round.
+    key = key .. ":" .. variant
+    local sec = self.sections[key]
+    if not sec then
+      sec = self:write(letter, ending, variant)
+      self.sections[key] = sec
+    end
+    return sec
+  end
   local sec = self.sections[key]
   if not sec then
     sec = self:write(letter, ending)
@@ -947,15 +990,43 @@ function Composer:varied(letter, ending, variant)
   return var
 end
 
-function Composer:write(letter, ending)
+-- The subject and what is made of it (see voices.lua), for this seed and mood.
+function Composer:material()
+  local mat = self.sections.material
+  if not mat then
+    mat = Voices.material(self.seed, self.style.subject, self.ctx)
+    self.sections.material = mat
+  end
+  return mat
+end
+
+-- Write every track of a section whose bars have their chords, in the order
+-- the tracks depend on each other; `skip` names a role that is already there.
+function Composer:fill(sec, letter, skip)
+  local style, mood, ctx = self.style, self.mood, self.ctx
+  for _, ti in ipairs(self.order) do
+    local track = style.tracks[ti]
+    if track.role ~= skip then
+      local make = gen[track.role]
+      if not make then error("rayproc: unknown track role '" .. tostring(track.role) .. "'", 0) end
+      make(sec, ti, track, RNG.new(self.seed, style.name, mood.name, letter, track.name or ti), ctx,
+        RNG.new(self.seed, "theme", letter, track.role, self.roleIndex[ti]))
+    end
+  end
+end
+
+-- An ordinary section: a chord loop. The chords come from the mood, or from
+-- the style's own entry for the letter ({ chords = { 1, 4, 5, 1 }, lift = 2 }).
+function kinds.loop(self, letter, ending, def)
   local style, mood, ctx = self.style, self.mood, self.ctx
   local rng = RNG.new(self.seed, style.name, mood.name, letter)
 
   local n = letter:byte() - 64 -- A = 1, B = 2, ...
-  local source = mood.progressions[self.progOrder[(n - 1) % #self.progOrder + 1]]
+  local source = type(def.chords) == "table" and #def.chords > 0 and def.chords
+    or mood.progressions[self.progOrder[(n - 1) % #self.progOrder + 1]]
   local prog = {}
   for i, degree in ipairs(source) do prog[i] = (degree - 1) % 7 end
-  if n >= 3 then
+  if n >= 3 and source ~= def.chords then
     -- Later sections substitute chords that share two tones with the original.
     for i = 2, #prog do
       if rng:chance(0.3) then prog[i] = (prog[i] + (rng:chance(0.5) and 2 or 5)) % 7 end
@@ -973,22 +1044,47 @@ function Composer:write(letter, ending)
   local sec = { length = #prog * bpc, bars = {}, prog = prog, ending = ending }
   for b = 1, sec.length do
     sec.bars[b] = { chord = prog[floor((b - 1) / bpc) + 1], chordStart = (b - 1) % bpc == 0,
-      letter = letter, index = b - 1, length = sec.length, tracks = {} }
+      letter = letter, index = b - 1, length = sec.length, tracks = {}, lift = tonumber(def.lift) }
   end
-  local roleCount = {}
-  for pass = 1, 2 do -- harmony voices read the melody, so they are written second
-    for ti, track in ipairs(style.tracks) do
-      if (track.role == "harmony") == (pass == 2) then
-        local make = gen[track.role]
-        if not make then error("rayproc: unknown track role '" .. tostring(track.role) .. "'", 0) end
-        local k = (roleCount[track.role] or 0) + 1
-        roleCount[track.role] = k
-        make(sec, ti, track, RNG.new(self.seed, style.name, mood.name, letter, track.name or ti), ctx,
-          RNG.new(self.seed, "theme", letter, track.role, k))
-      end
-    end
-  end
+  self:fill(sec, letter)
   return sec
+end
+
+-- A planned section: counterpoint. The plan (voices.lua) gives the chords,
+-- one to a bar, and says which voice has the subject where; any other tracks
+-- of the style play over those chords as they would in a loop.
+local function planned(kind)
+  kinds[kind] = function(self, letter, ending, def, variant)
+    local ctx = self.ctx
+    local rng = RNG.new(self.seed, self.style.name, self.mood.name, letter, "voices", variant)
+    local lift = tonumber(def.lift) or 0
+    if lift ~= 0 then
+      -- In another key the voices keep their registers: what the lift raises
+      -- them by, they are written lower.
+      local down = floor(lift * 7 / 12 + 0.5)
+      local voices = {}
+      for v, voice in ipairs(ctx.voices) do
+        voices[v] = { ti = voice.ti, center = voice.center - down, lo = voice.lo - down, hi = voice.hi - down }
+      end
+      ctx = setmetatable({ voices = voices }, { __index = ctx })
+    end
+    local plan = Voices.plans[kind](self:material(), ctx, def, ending, variant)
+    local length = #plan.chords
+    local sec = { length = length, bars = {}, prog = plan.chords, ending = ending, variant = variant }
+    for b = 1, length do
+      sec.bars[b] = { chord = plan.chords[b], chordStart = true, letter = letter, index = b - 1,
+        length = length, tracks = {}, lift = tonumber(plan.lift) }
+    end
+    writeVoices(sec, plan, ctx, rng)
+    self:fill(sec, letter, "voice")
+    return sec
+  end
+end
+for _, kind in ipairs({ "exposition", "entry", "episode", "stretto" }) do planned(kind) end
+
+function Composer:write(letter, ending, variant)
+  local kind, def = self:kindOf(letter)
+  return kinds[kind](self, letter, ending, def, variant or 0)
 end
 
 -- A transition of `bars` bars into the configured music (see bridge above).
@@ -1028,7 +1124,11 @@ function Composer:intro(bars)
     local tracks = {}
     for ti, track in ipairs(self.style.tracks) do
       local role = track.role
-      if role == "lead" or role == "harmony" or role == "drums" then
+      if role == "voice" then
+        -- Only the bass prepares the first entry.
+        local rank = self.ctx.voiceRank[ti]
+        tracks[ti] = (rank > 1 and rank == #self.ctx.voices) and leadIn.bars[b].tracks[ti] or {}
+      elseif role == "lead" or role == "harmony" or role == "drums" then
         tracks[ti] = leadIn.bars[b].tracks[ti]
       else
         -- Notes that would ring into the piece are cut at its first downbeat.
@@ -1049,6 +1149,15 @@ function Composer:intro(bars)
   return sec
 end
 
+-- What a counterpoint voice does where the whole band plays one figure (the
+-- closing bar, a fanfare): the top voice is the melody, the lowest the bass,
+-- those between hold a chord tone.
+function standIn(track, ti, ctx)
+  if track.role ~= "voice" then return track.role end
+  local rank, n = ctx.voiceRank[ti], #ctx.voices
+  return (rank == 1) and "lead" or (rank == n) and "bass" or "inner"
+end
+
 -- A closing bar: every track of the style comes to rest on the tonic chord.
 -- Its letter is ".".
 function Composer:outro()
@@ -1058,8 +1167,10 @@ function Composer:outro()
   local S = ctx.steps
   local bar = { chord = 0, chordStart = true, letter = ".", index = 0, length = 1, tracks = {} }
   for ti, track in ipairs(self.style.tracks) do
-    local role, notes = track.role, {}
-    if role == "pad" then
+    local role, notes = standIn(track, ti, ctx), {}
+    if role == "inner" then
+      notes[1] = { step = 0, dur = S, deg = theory.nearestChordTone(ctx.voices[ctx.voiceRank[ti]].center, 0, 3), vel = 0.75, lvl = 0 }
+    elseif role == "pad" then
       local base7 = ((track.octave or 0) + ctx.octave) * 7
       for _, t in ipairs(voicing(0, track.voices or ctx.chordSize, ctx.padAdd, ctx)) do
         notes[#notes + 1] = { step = 0, dur = S, deg = base7 + t, vel = 0.8, lvl = 0 }
@@ -1137,10 +1248,13 @@ function Composer:fanfare(def)
   end
   local final = sec.bars[bars].chord
   for ti, track in ipairs(self.style.tracks) do
-    local role = track.role
+    local role = standIn(track, ti, ctx)
     for b, bar in ipairs(sec.bars) do
       local notes, last = {}, b == bars
-      if role == "pad" then
+      if role == "inner" then
+        notes[1] = { step = 0, dur = S, deg = theory.nearestChordTone(ctx.voices[ctx.voiceRank[ti]].center, bar.chord, 3),
+          vel = last and 0.9 or 0.75, lvl = 0 }
+      elseif role == "pad" then
         local base7 = ((track.octave or 0) + ctx.octave) * 7
         for _, t in ipairs(voicing(bar.chord, track.voices or ctx.chordSize, nil, ctx)) do
           notes[#notes + 1] = { step = 0, dur = S, deg = base7 + t, vel = last and 0.95 or 0.8, lvl = 0 }

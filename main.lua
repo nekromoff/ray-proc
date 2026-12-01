@@ -22,6 +22,8 @@ local TRACK_COLORS = {
   pad = { 0.45, 0.6, 0.95 }, keys = { 0.45, 0.6, 0.95 }, drone = { 0.35, 0.4, 0.7 },
   bass = { 0.95, 0.55, 0.35 }, arp = { 0.5, 0.9, 0.6 }, lead = { 1, 0.85, 0.35 },
   bells = { 0.85, 0.6, 1 }, harmony = { 1, 0.6, 0.45 }, drums = { 0.6, 0.6, 0.6 }, perc = { 0.6, 0.6, 0.6 },
+  -- counterpoint voices are coloured by name (the fourth is "bass")
+  soprano = { 1, 0.85, 0.35 }, alto = { 0.5, 0.9, 0.6 }, tenor = { 0.45, 0.6, 0.95 },
 }
 
 -- upcoming: notes still to come (from music.onUpcoming), drawn moving left
@@ -32,7 +34,7 @@ local intensity, slider, dragging = START.intensity, { x = 110, y = 396, w = 400
 local bpm = false
 -- Balance sliders: each sets the volume of a group of roles, 0 .. 2 (middle = the style's own).
 local MIX = {
-  { label = "Melody", roles = { "lead", "harmony" } },
+  { label = "Melody", roles = { "lead", "harmony", "voice" } },
   { label = "Chords", roles = { "pad", "arp", "sparkle", "drone" } },
   { label = "Bass", roles = { "bass" } },
   { label = "Drums", roles = { "drums" } },

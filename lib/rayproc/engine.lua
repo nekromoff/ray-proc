@@ -190,7 +190,9 @@ end
 -- last section of its form that much higher (the "key change" that lifts a
 -- song's final chorus); the next pass through the form starts in the key again.
 -- Only forms of three sections or more.
-function Engine:liftFor()
+function Engine:liftFor(bar)
+  -- A section of the style may be written in a key of its own.
+  if bar and bar.lift then return bar.lift end
   local lift = tonumber(self.style.lift) or 0
   if lift == 0 then return 0 end
   local c = self.composer
@@ -718,7 +720,7 @@ function Engine:step()
     else
       if self.fresh then self.fresh = false else self.composer:advance() end
       self.bar = self.composer:getBar()
-      self.lift = self:liftFor()
+      self.lift = self:liftFor(self.bar)
     end
     self.barCount = self.barCount + 1
     self.delay:setTime(self.delayBeats * 60 / self.bpm)
@@ -810,11 +812,13 @@ function Engine:step()
       if from > 0 then
         level = (from < 1) and max(0, (I - from) / (1 - from)) or 1
         gain = gain * clamp((I - from) / 0.1, 0.3, 1) -- tracks ease in
+      elseif track.layered then
+        level = I -- always there; the intensity decides how much of it
       end
       level = level * density -- sparse moods drop embellishments, busy ones add them
       if self.leaving then level = level * 0.5 end
       local role = track.role
-      local gate = (track.gate or 0.95) * ((role == "lead" or role == "harmony" or role == "arp" or role == "bass") and moodGate or 1)
+      local gate = (track.gate or 0.95) * ((role == "lead" or role == "harmony" or role == "arp" or role == "bass" or role == "voice") and moodGate or 1)
       -- A mood's detuning is for the sustained background only; a detuned
       -- melody just sounds out of tune.
       synth.detune = (role == "pad" or role == "drone") and (mood.detune or 1) or 1
@@ -882,7 +886,7 @@ function Engine:announce(s, S, I, spb, chosen)
     local bar, sectionIndex, length = c.bar, c.sectionIndex, c.length
     c:advance()
     local ok, nextBar = pcall(c.getBar, c)
-    local lift = self:liftFor()
+    local lift = self:liftFor(ok and nextBar)
     c.bar, c.sectionIndex, c.length = bar, sectionIndex, length
     if ok and nextBar then
       self:announceBar(nextBar, self.barCount + 1, 0, S, I, at(S) - at(s), lift, chosen, spb, true)
@@ -902,9 +906,10 @@ function Engine:announceBar(bar, barNo, s, S, I, offset, lift, chosen, spb, ahea
     if ahead then on = I >= from and I < (track.to or 2) else on = self.active[ti] end
     if notes and on then
       local level = (from > 0 and from < 1) and max(0, (I - from) / (1 - from)) or 1
+      if from <= 0 and track.layered then level = I end
       level = level * density * ((self.leaving and not ahead) and 0.5 or 1)
       local role = track.role
-      local gate = (track.gate or 0.95) * ((role == "lead" or role == "harmony" or role == "arp" or role == "bass") and moodGate or 1)
+      local gate = (track.gate or 0.95) * ((role == "lead" or role == "harmony" or role == "arp" or role == "bass" or role == "voice") and moodGate or 1)
       for _, n in ipairs(notes) do
         if n.step >= s and n.step < S and n.lvl <= level then
           local step = n.step

@@ -37,8 +37,17 @@ P.patches = loadDir(base, "instruments")
 -- file per style in styles/. Each
 -- track has a role (what it plays), a patch (how it sounds) and `from`, the
 -- intensity at which it joins in.
---   roles: pad, drone, bass, arp, lead, harmony, sparkle, drums
---   harmony: a second voice a third under the lead track (shift = octaves)
+--   roles: pad, drone, bass, arp, lead, harmony, sparkle, drums, voice
+--   harmony: a second voice a third under the lead track (shift = octaves),
+--            or under the track that `after` names
+--   voice:   a counterpoint voice (see voices.lua). The voices of a style
+--            share a subject - the seed's tune - and are written against each
+--            other. octave and offset (scale steps) place the middle of its
+--            range; the highest is the top voice, the lowest the bass.
+--   after:   the name (or role) of a track this one reads, so it is written
+--            after it
+--   layered: true = the track always plays and the intensity decides how
+--            much of it (instead of `from`, which keeps it out until then)
 --   pad tracks: held = true for slow sounds that always sustain the chord
 --               (they ignore a rhythm's chord pattern; arps play it instead)
 -- Style-wide: rhythm (the rhythm used unless one is chosen), chordSize (3 or
@@ -48,6 +57,24 @@ P.patches = loadDir(base, "instruments")
 -- plays that much higher, the classic key change before the end; 0 = none).
 -- A style may still set bpm, swing, barsPerChord and track patterns itself;
 -- they apply where the rhythm in use leaves them open.
+--
+-- sections says what the letters of a form are; a letter without an entry is
+-- a chord loop from the mood, as ever. Every entry may have lift (semitones:
+-- that section is in another key).
+--   { chords = { 1, 6, 4, 5 } }          a loop over these chords
+--   { kind = "exposition" }              the voices enter one by one with the
+--                                        subject (order = { 2, 1, 3, 4 })
+--   { kind = "episode", bars = 4 }       two voices pass a bar of the subject
+--                                        around, falling by fifths
+--   { kind = "entry", voices = { 2, 3 }, at = 5, invert = true }
+--                                        the subject returns in those voices,
+--                                        `at` scale steps away; invert turns
+--                                        the answering ones upside down
+--   { kind = "stretto", gap = 1, augment = true }
+--                                        entries `gap` bars apart, the bass at
+--                                        half speed, then a held tonic chord
+-- The planned kinds need voice tracks. subject = { bars = 1..4, density,
+-- sixteenths } says how the voices read the seed's tune.
 ------------------------------------------------------------------------------
 P.styles = loadDir(base, "styles")
 

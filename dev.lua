@@ -120,7 +120,8 @@ function tests.composer_handles_every_style_and_mood()
       local bars = compose(style, mood, 9, 40)
       for _, bar in ipairs(bars) do
         assert(bar.chord >= 0 and bar.chord <= 6, "chord out of range")
-        assert(bar.length == 4 * (presets.rhythms[sdef.rhythm].barsPerChord or 1))
+        -- A style that plans its own sections decides how long they are.
+        assert(sdef.sections or bar.length == 4 * (presets.rhythms[sdef.rhythm].barsPerChord or 1))
         for ti in ipairs(sdef.tracks) do
           for _, n in ipairs(bar.tracks[ti]) do
             assert(n.step >= 0 and n.step < 16 and n.dur > 0 and n.lvl >= 0 and n.lvl <= 1,
@@ -203,6 +204,181 @@ function tests.sections_end_with_a_turnaround_or_cadence()
   c:configure(defs.styles.chiptune, defs.moods.dark, 3, true)
   c.sectionIndex = #c.form - 1
   assert(select(2, c:place()) == "none")
+end
+
+------------------------------------------------------------------------------
+-- Counterpoint (role "voice", planned sections: see voices.lua).
+
+-- The notes of the voices of a bar, from the top down.
+local function voicesOf(styleName, bar)
+  local out = {}
+  for ti, track in ipairs(presets.styles[styleName].tracks) do
+    if track.role == "voice" then out[#out + 1] = bar.tracks[ti] end
+  end
+  return out
+end
+
+-- The fugue's voices enter one by one: the subject alone, then an answer a
+-- fifth up with the same rhythm while the first voice goes on.
+function tests.fugue_exposition_enters_voice_by_voice()
+  local bars = compose("fugue", "happy", 7, 8)
+  local sounding, entered = {}, {}
+  for b, bar in ipairs(bars) do
+    assert(bar.letter == "E" and bar.length == 8, "four voices, two bars each")
+    local count = 0
+    for v, notes in ipairs(voicesOf("fugue", bar)) do
+      if #notes > 0 then
+        count = count + 1
+        if not entered[v] then entered[v] = { bar = b, notes = notes } end
+      end
+    end
+    sounding[b] = count
+  end
+  assert(sounding[1] == 1 and sounding[2] == 1, "the subject is heard alone first")
+  assert(sounding[3] == 2 and sounding[5] == 3 and sounding[7] == 4, "then one more voice every two bars")
+  local order = {}
+  for v = 1, 4 do
+    assert(entered[v], "every voice enters")
+    order[(entered[v].bar + 1) / 2] = entered[v].notes
+  end
+  local subject = order[1]
+  for i = 2, 4 do
+    local entry = order[i]
+    assert(#entry == #subject, "every entry has the subject's rhythm")
+    local shift = entry[1].deg - subject[1].deg
+    -- Subject entries are octaves apart, answers a fifth up (or a fourth down).
+    assert(shift % 7 == ((i % 2 == 0) and 4 or 0), "entry " .. i .. " is " .. shift .. " steps from the subject")
+    for k, n in ipairs(entry) do
+      assert(n.step == subject[k].step and n.deg - subject[k].deg == shift and n.lvl == 0)
+    end
+  end
+end
+
+-- The form: exposition, episodes, an entry in the dominant key, one upside
+-- down, and a stretto that closes on a held tonic chord.
+function tests.fugue_follows_its_form()
+  local bars = compose("fugue", "heroic", 3, 37)
+  local letters = {}
+  for _, bar in ipairs(bars) do letters[#letters + 1] = bar.letter end
+  assert(table.concat(letters) == "EEEEEEEEPPPPMMMMPPPPNNNNPPPPSSSSSSSSE", table.concat(letters))
+  for _, bar in ipairs(bars) do
+    assert((bar.lift or 0) == ((bar.letter == "M") and 7 or 0), "only the middle entry is in another key")
+    assert(bar.chord >= 0 and bar.chord <= 6)
+  end
+  -- Episodes come back varied: the three in one pass are not the same bars.
+  assert(serialize(bars[9].tracks) ~= serialize(bars[17].tracks))
+  local last = bars[36]
+  assert(last.chord == 0)
+  local voices = voicesOf("fugue", last)
+  for v, notes in ipairs(voices) do
+    assert(#notes == 1 and notes[1].step == 0 and notes[1].dur == 16 and notes[1].deg % 7 % 2 == 0,
+      "the last bar is one tonic chord")
+    assert(v == 1 or notes[1].deg < voices[v - 1][1].deg, "voices do not share a note in it")
+  end
+  assert(voices[4][1].deg % 7 == 0, "with the tonic in the bass")
+end
+
+-- The same seed is the same fugue; the tune is the one a lead plays.
+function tests.fugue_is_deterministic_and_uses_the_seeds_theme()
+  local a = serialize(compose("fugue", "sad", 12, 40))
+  assert(a == serialize(compose("fugue", "sad", 12, 40)))
+  assert(a ~= serialize(compose("fugue", "sad", 13, 40)))
+  -- The subject's head falls on steps the seed's theme has: the denser
+  -- chiptune lead plays on every one of them.
+  local lead = {}
+  for _, n in ipairs(compose("chiptune", "happy", 42, 1)[1].tracks[trackOf("chiptune", "lead")]) do lead[n.step] = true end
+  local first
+  for _, notes in ipairs(voicesOf("fugue", compose("fugue", "happy", 42, 1)[1])) do
+    if #notes > 0 then first = notes end
+  end
+  for _, n in ipairs(first) do
+    assert(n.step == 0 or lead[n.step], "the subject should keep to the theme's rhythm")
+  end
+end
+
+-- Counterpoint is written to sound together: on the beats, few pairs of
+-- voices are a second or a seventh apart, and voices rarely cross.
+function tests.voices_sound_together()
+  for _, mood in ipairs({ "happy", "sad", "heroic", "calm", "mysterious", "action" }) do
+    for seed = 1, 3 do
+      local pairs_, clash, crossed = 0, 0, 0
+      for _, bar in ipairs(compose("fugue", mood, seed, 72)) do
+        local grids = {}
+        for v, notes in ipairs(voicesOf("fugue", bar)) do
+          local g = {}
+          for _, n in ipairs(notes) do
+            for s = n.step, math.min(16, n.step + n.dur) - 1 do g[s] = n.deg end
+          end
+          grids[v] = g
+        end
+        for s = 0, 12, 4 do
+          for hi = 1, #grids do
+            for lo = hi + 1, #grids do
+              local x, y = grids[hi][s], grids[lo][s]
+              if x and y then
+                pairs_ = pairs_ + 1
+                local up = math.abs(x - y) % 7
+                if up == 1 or up == 6 then clash = clash + 1 end
+                if y > x then crossed = crossed + 1 end
+              end
+            end
+          end
+        end
+      end
+      local where = ("%s/%d: "):format(mood, seed)
+      if os.getenv("PROFILE") then print(where, pairs_, clash / pairs_, crossed / pairs_) end
+      assert(pairs_ > 500, where .. "the voices should play together")
+      assert(clash < pairs_ * 0.1, where .. clash .. " clashes on " .. pairs_ .. " beats")
+      assert(crossed < pairs_ * 0.08, where .. crossed .. " crossings on " .. pairs_ .. " beats")
+    end
+  end
+end
+
+-- Low intensity leaves the subject entries; the other parts come in above it.
+-- A section in another key is played there.
+function tests.fugue_layers_with_intensity_and_changes_key()
+  local low = render(newEngine({ style = "fugue", mood = "happy", seed = 7, intensity = 0.1, bpm = 240 }), 12)
+  local high = render(newEngine({ style = "fugue", mood = "happy", seed = 7, intensity = 1, bpm = 240 }), 20)
+  assert(low.notes > 20 and high.notes > low.notes * 3, ("notes: low %d, high %d"):format(low.notes, high.notes))
+  local lifts = {}
+  for _, bar in ipairs(high.bars) do lifts[bar.letter] = bar.lift end
+  assert(lifts.E == 0 and lifts.P == 0 and lifts.M == 7, "the middle entry is a fifth up")
+end
+
+-- Voices and planned sections are open to any style: voices over a mood's
+-- chord loop, a section with chords and a key of its own, a track that reads
+-- another one by name.
+function tests.voices_and_sections_in_a_custom_style()
+  local defs = util.loadDefs(presets)
+  local style = {
+    name = "duo", rhythm = "laidback", forms = { "AX" },
+    sections = { X = { chords = { 1, 6, 4, 5 }, lift = 3 } },
+    tracks = {
+      { name = "pad", role = "pad", patch = "warmpad" },
+      { name = "upper", role = "voice", patch = "flute", octave = 1 },
+      { name = "lower", role = "voice", patch = "guitar", octave = 0 },
+      { name = "shadow", role = "harmony", patch = "flute", after = "upper" },
+    },
+  }
+  local c = Composer.new()
+  c:configure(style, defs.moods.calm, 5, true, defs.rhythms.laidback)
+  local seen = {}
+  for _ = 1, 8 do
+    local bar = c:getBar()
+    seen[bar.letter] = bar
+    assert(#bar.tracks[1] > 0 or not bar.chordStart)
+    assert(#bar.tracks[2] > 0 and #bar.tracks[4] == #bar.tracks[2], "the shadow follows the upper voice")
+    for i, n in ipairs(bar.tracks[4]) do assert(n.deg < bar.tracks[2][i].deg) end
+    c:advance()
+  end
+  assert(seen.A and seen.X and seen.A.lift == nil and seen.X.lift == 3)
+  local first = c:section("A").bars
+  assert(#first[1].tracks[3] > 0, "voices in a loop both play from the start")
+  -- A planned section without voices to play it is an ordinary loop.
+  local plain = { name = "plain", forms = { "E" }, sections = { E = { kind = "exposition" } },
+    tracks = { { name = "pad", role = "pad", patch = "warmpad" } } }
+  c:configure(plain, defs.moods.calm, 5, true, defs.rhythms.laidback)
+  assert(c:getBar().length == 4 and #c:getBar().tracks[1] > 0)
 end
 
 function tests.stop_with_outro_plays_a_closing_bar()
@@ -996,8 +1172,10 @@ end
 function tests.harmony_follows_the_melody()
   for style in pairs(presets.styles) do
     local lead, harmony = trackOf(style, "lead"), trackOf(style, "harmony")
-    assert(lead and harmony, style .. " should have a melody and a second voice")
-    for _, mood in ipairs({ "happy", "sad", "dark" }) do
+    -- A style of counterpoint voices has no melody with a shadow.
+    local voices = trackOf(style, "voice") and not lead
+    assert(voices or (lead and harmony), style .. " should have a melody and a second voice")
+    for _, mood in ipairs(voices and {} or { "happy", "sad", "dark" }) do
       for _, bar in ipairs(compose(style, mood, 12, 16)) do
         local a, b = bar.tracks[lead], bar.tracks[harmony]
         assert(#a == #b)
