@@ -9,6 +9,10 @@ love .
 
 runs the demo (styles, moods, events, intensity slider, live note view).
 
+You can paste seed tracks into the demo player, try:
+- `style=darksynth, rhythm=rock, mood=action, key=G, seed=38628, intensity=0.97`
+- `style=fugue, rhythm=dance, mood=action, key=G, seed=51308, bpm=145, intensity=0.94`
+
 [output.webm](https://github.com/user-attachments/assets/2ee6e6ed-461a-41d8-af98-4df9b815ef12)
 
 ## Use
